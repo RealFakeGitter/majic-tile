@@ -57,6 +57,8 @@ public class ButtonWatchService extends Service {
     private static final int FLAG_PRESSED = 0x01;
     /** The same tracker keeps marking its advert for a while after one press. */
     private static final long PRESS_COOLDOWN_MS = 20_000L;
+    /** No scan result at all for this long means the platform has silently stopped our scan. */
+    private static final long STALE_SCAN_MS = 120_000L;
 
     static volatile boolean running;
 
@@ -64,6 +66,8 @@ public class ButtonWatchService extends Service {
     private BluetoothLeScanner scanner;
     private ScanCallback callback;
     private boolean scanning;
+    /** When the scan started or last delivered a result, so a silently dropped scan gets restarted. */
+    private volatile long lastScanActivity;
 
     /** One tracker's private IDs (sorted), so its advertisements can be recognized. */
     private static final class Track {
@@ -79,7 +83,8 @@ public class ButtonWatchService extends Service {
     }
 
     private List<Track> tracks = new ArrayList<>();
-    private final Map<String, Long> lastPress = new HashMap<>();
+    /** Shared by this service and the left-behind watch's scans, which run in the same process. */
+    private static final Map<String, Long> lastPress = new HashMap<>();
 
     @Override
     public void onCreate() {
@@ -103,9 +108,11 @@ public class ButtonWatchService extends Service {
         }
         running = true;
         reloadTiles();
+        // the app asks for a fresh start every time it comes to the front: begin with a clean scan
+        stopScan();
         startScan();
         handler.removeCallbacks(watchdog);
-        handler.postDelayed(watchdog, 60_000L);
+        handler.postDelayed(watchdog, 30_000L);
         return START_STICKY;
     }
 
@@ -166,18 +173,20 @@ public class ButtonWatchService extends Service {
         callback = new ScanCallback() {
             @Override
             public void onScanResult(int type, ScanResult result) {
+                lastScanActivity = System.currentTimeMillis();
                 look(result);
             }
 
             @Override
             public void onBatchScanResults(List<ScanResult> results) {
+                lastScanActivity = System.currentTimeMillis();
                 for (ScanResult r : results) look(r);
             }
 
             @Override
             public void onScanFailed(int errorCode) {
                 Log.w(TAG, "button watch scan failed: " + errorCode);
-                scanning = false;
+                stopScan();
                 handler.postDelayed(ButtonWatchService.this::startScan, 30_000L);
             }
         };
@@ -191,6 +200,7 @@ public class ButtonWatchService extends Service {
             s.startScan(filters, settings, callback);
             scanner = s;
             scanning = true;
+            lastScanActivity = System.currentTimeMillis();
             Log.i(TAG, "button watch scanning");
         } catch (Throwable e) {
             Log.w(TAG, "button watch could not scan: " + e.getMessage());
@@ -209,12 +219,25 @@ public class ButtonWatchService extends Service {
         callback = null;
     }
 
+    /**
+     * Android sometimes drops a long-running scan without telling the app (a Bluetooth reset, a
+     * scan quota), and the flag would still say it is running. If no result has arrived for two
+     * minutes, throw the scan away and start a new one.
+     */
     private final Runnable watchdog = new Runnable() {
         @Override
         public void run() {
             if (!running) return;
-            if (!scanning) startScan();
-            handler.postDelayed(this, 60_000L);
+            long now = System.currentTimeMillis();
+            if (!scanning) {
+                startScan();
+            } else if (now - lastScanActivity > STALE_SCAN_MS) {
+                Log.i(TAG, "button watch: no Bluetooth results for "
+                        + ((now - lastScanActivity) / 1000L) + " s, restarting the scan");
+                stopScan();
+                startScan();
+            }
+            handler.postDelayed(this, 30_000L);
         }
     };
 
@@ -236,18 +259,33 @@ public class ButtonWatchService extends Service {
             if (track == null) return;
             // this scan runs all the time, so it also tells the left-behind watch what is here
             TileBle.noteHeard(this, track.uuid, result.getDevice().getAddress(), result.getRssi());
-            if ((sd[1] & FLAG_PRESSED) == 0) return;
-            String name = track.name;
+            buttonIfPressed(this, track.uuid, track.name, result.getRssi(),
+                    (sd[1] & FLAG_PRESSED) != 0);
+        } catch (Throwable e) {
+            Log.w(TAG, "button watch line failed: " + e);
+        }
+    }
+
+    /**
+     * Ring the phone when an advertisement says its Tile's button is pressed. Called from this
+     * service's own scan and from the left-behind watch's scan, so a press is still heard if one
+     * scan is briefly quiet.
+     */
+    static void buttonIfPressed(Context ctx, String uuid, String name, int rssi, boolean pressed) {
+        if (!pressed || !wanted(ctx)) return;
+        try {
             long now = System.currentTimeMillis();
             // while this app rings that tracker itself, its advert looks the same: ignore it
             if (name.equals(TileBle.suppressName) && now < TileBle.suppressUntil) return;
-            Long was = lastPress.get(name);
-            if (was != null && now - was < PRESS_COOLDOWN_MS) return;
-            lastPress.put(name, now);
-            Log.i(TAG, "Tile button over Bluetooth: " + name + " rssi=" + result.getRssi());
-            PhoneRinger.get(this).start(5 * 60_000L);
+            synchronized (lastPress) {
+                Long was = lastPress.get(name);
+                if (was != null && now - was < PRESS_COOLDOWN_MS) return;
+                lastPress.put(name, now);
+            }
+            Log.i(TAG, "Tile button over Bluetooth: " + name + " rssi=" + rssi);
+            PhoneRinger.get(ctx).start(5 * 60_000L);
         } catch (Throwable e) {
-            Log.w(TAG, "button watch line failed: " + e);
+            Log.w(TAG, "button ring failed: " + e);
         }
     }
 
@@ -331,6 +369,8 @@ public class ButtonWatchService extends Service {
     static void setWanted(Context ctx, boolean on) {
         ctx.getSharedPreferences("magictile", Context.MODE_PRIVATE)
                 .edit().putBoolean("button_watch", on).apply();
+        // a held link hides the tracker's advertisements, and with them its button press
+        if (on) TileBle.disconnectAll();
         update(ctx);
     }
 

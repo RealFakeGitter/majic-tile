@@ -177,10 +177,10 @@ final class TileBle {
             return out;
         }
         // one private-ID table per tracker, with the tracker behind each id
-        final Map<Long, String> owner = new HashMap<>();
+        final Map<Long, Tiles.Tile> owner = new HashMap<>();
         for (Tiles.Tile t : tiles) {
             try {
-                for (Long pid : privateIds(t.authKey, t.uuid).keySet()) owner.put(pid, t.uuid);
+                for (Long pid : privateIds(t.authKey, t.uuid).keySet()) owner.put(pid, t);
             } catch (Exception e) {
                 android.util.Log.w("MajicTile", "watch key failed for " + t.name + ": " + e.getMessage());
             }
@@ -208,18 +208,22 @@ final class TileBle {
                 }
                 Long pid = privateId(rec);
                 if (pid == null) return;
-                String uuid = owner.get(pid);
-                if (uuid == null) {
+                Tiles.Tile tile = owner.get(pid);
+                if (tile == null) {
                     synchronized (out) {
                         foreign[0]++;
                     }
                     return;
                 }
+                String uuid = tile.uuid;
                 synchronized (out) {
                     Integer was = out.get(uuid);
                     if (was == null || result.getRssi() > was) out.put(uuid, result.getRssi());
                 }
                 rememberAddress(ctx, uuid, result.getDevice().getAddress());
+                // the guard's scan also hears button presses, a second listener for the phone ring
+                ButtonWatchService.buttonIfPressed(ctx, uuid, tile.name, result.getRssi(),
+                        sd.length > 1 && (sd[1] & 0x01) != 0);
             }
         };
         try {
@@ -560,6 +564,9 @@ final class TileBle {
      * ends, and a positive number is how many milliseconds it may sit idle before closing.
      */
     static long keepMs(Context ctx) {
+        // With the Tile-button ring on, never keep a link open between uses: a connected tracker
+        // stops advertising, so its button press would never reach ButtonWatchService.
+        if (ButtonWatchService.wanted(ctx)) return 0;
         return ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
                 .getLong(KEY_KEEP, KEEP_DEFAULT_MS);
     }

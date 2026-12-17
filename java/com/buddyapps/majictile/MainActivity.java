@@ -299,7 +299,7 @@ public class MainActivity extends Activity {
         root.addView(link, marginTop(10));
 
         TextView linkNote = new TextView(this);
-        linkNote.setText(keep == 0
+        linkNote.setText((keep == 0 || buttonRing)
                 ? "The link closes as soon as a ring or Find ends, so every Tile button press is heard."
                 : "The link is opened in advance while this screen is on and stays open after a ring "
                         + "or Find, so the next one starts at once. It closes when you leave the app, "
