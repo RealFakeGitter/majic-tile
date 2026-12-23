@@ -85,7 +85,15 @@ final class TileBle {
     static final UUID CCCD = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb");
 
     private static final int COUNTER_MAX = 8641;
+    private static final byte VOLUME_MEDIUM = 2;
     private static final byte VOLUME_HIGH = 3;
+
+    /** How long the Tile sounds to confirm a button press. */
+    private static final int CONFIRM_MS = 1000;
+    /** A confirmation later than this after the press would only confuse. */
+    private static final long CONFIRM_LATEST_MS = 20_000L;
+    /** The Tile may still mark its advertisement for a moment after the confirmation. */
+    private static final long CONFIRM_QUIET_MS = 15_000L;
 
     // The SONG command (TOA command 5) and its answer (TOA response 7) share these first bytes.
     // Play = 2 and stop = 3, answered with the same number; 32 is a refusal. Sources: node-tile
@@ -983,6 +991,61 @@ final class TileBle {
             // the repeat loop is over, but the tracker still plays the melody it was given
             r.stopRing();
             releaseAfterUse(ctx, tile.uuid);
+        }
+    }
+
+    /**
+     * The phone rings because this tracker's button was pressed: connect briefly and let the
+     * tracker sound for a moment, so whoever pressed it knows it worked. Returns at once.
+     */
+    static void confirmButton(Context context, String uuid, String name) {
+        final Context ctx = context.getApplicationContext();
+        final long pressedAt = System.currentTimeMillis();
+        new Thread(() -> {
+            // holding the lock keeps a Ring from the app waiting until this link is closed again
+            synchronized (opLock(uuid)) {
+                // with the button watch on, links are closed after every use: an open one is in use
+                if (linkedNow(uuid)) {
+                    Log.i(TAG, "confirm: skipped, the app is using the link to " + name);
+                    return;
+                }
+                try {
+                    confirmLocked(ctx, uuid, name, pressedAt);
+                } catch (Throwable e) {
+                    Log.w(TAG, "confirm: " + name + " could not be reached: " + e.getMessage());
+                }
+            }
+        }, "tile-confirm").start();
+    }
+
+    private static void confirmLocked(Context ctx, String uuid, String name, long pressedAt)
+            throws Exception {
+        Tiles.Tile tile = null;
+        for (Tiles.Tile t : Tiles.load(ctx)) if (uuid.equals(t.uuid)) tile = t;
+        if (tile == null) {
+            Log.w(TAG, "confirm: " + name + " is no longer in the app");
+            return;
+        }
+        Log.i(TAG, "confirm: connecting to " + name);
+        Ringer r = acquireLocked(ctx, tile, 8000, QUIET);
+        try {
+            long took = System.currentTimeMillis() - pressedAt;
+            if (took > CONFIRM_LATEST_MS) {
+                Log.i(TAG, "confirm: too late (" + took + " ms), no sound");
+                return;
+            }
+            Log.i(TAG, "confirm: connected " + took + " ms after the press, sounding " + name);
+            suppressName = name;
+            suppressUntil = System.currentTimeMillis() + CONFIRM_QUIET_MS;
+            // a Tile without TSD would play its whole melody: the stop command cuts it short
+            r.ring(VOLUME_MEDIUM, 1, false);
+            r.pump(CONFIRM_MS);
+            boolean quiet = r.stopRing();
+            suppressUntil = System.currentTimeMillis() + CONFIRM_QUIET_MS;
+            Log.i(TAG, "confirm: done, stop " + (quiet ? "confirmed" : "not confirmed"));
+        } finally {
+            // always close it: a connected Tile does not advertise, so its next press would be lost
+            dropLink(uuid, r);
         }
     }
 

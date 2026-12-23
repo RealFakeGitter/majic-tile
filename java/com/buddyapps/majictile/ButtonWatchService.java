@@ -41,7 +41,7 @@ import javax.crypto.spec.SecretKeySpec;
  *
  * It never talks to the cloud and does not need the Tile app: a tracker marks its advertisement
  * while its button is pressed (the flags byte of the 0xFEED service data goes from 0x00 to 0x01),
- * and this service watches for that.
+ * and this service watches for that. Once the phone rings, the tracker sounds briefly to confirm.
  */
 public class ButtonWatchService extends Service {
 
@@ -291,7 +291,14 @@ public class ButtonWatchService extends Service {
                 lastPress.put(name, now);
             }
             Log.i(TAG, "Tile button over Bluetooth: " + name + " rssi=" + rssi);
+            boolean already = PhoneRinger.ringing;
             PhoneRinger.get(ctx).start(5 * 60_000L);
+            if (already || !PhoneRinger.ringing) {
+                Log.i(TAG, "confirm: no sound on " + name + ", the phone "
+                        + (already ? "was already ringing" : "did not ring"));
+            } else {
+                TileBle.confirmButton(ctx, uuid, name);
+            }
         } catch (Throwable e) {
             Log.w(TAG, "button ring failed: " + e);
         }
