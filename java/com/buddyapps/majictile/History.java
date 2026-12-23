@@ -79,7 +79,7 @@ final class History {
                 if (e.t > 0) out.add(e);
             }
         } catch (Exception e) {
-            Log.w("MajicTile", "history read failed: " + e);
+            Log.w("MajicTile", "history read failed: " + e.getClass().getSimpleName());
         }
         return out;
     }
