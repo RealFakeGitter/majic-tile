@@ -85,6 +85,7 @@ public class ButtonWatchService extends Service {
     private List<Track> tracks = new ArrayList<>();
     /** Shared by this service and the left-behind watch's scans, which run in the same process. */
     private static final Map<String, Long> lastPress = new HashMap<>();
+    private static volatile long lastIgnoredLog;
 
     @Override
     public void onCreate() {
@@ -276,7 +277,14 @@ public class ButtonWatchService extends Service {
         try {
             long now = System.currentTimeMillis();
             // while this app rings that tracker itself, its advert looks the same: ignore it
-            if (name.equals(TileBle.suppressName) && now < TileBle.suppressUntil) return;
+            if (name.equals(TileBle.suppressName) && now < TileBle.suppressUntil) {
+                if (now - lastIgnoredLog > 5000) {
+                    lastIgnoredLog = now;
+                    Log.i(TAG, "button: flag from " + name + " ignored, this app rang it itself (for "
+                            + (TileBle.suppressUntil - now) / 1000 + " s more)");
+                }
+                return;
+            }
             synchronized (lastPress) {
                 Long was = lastPress.get(name);
                 if (was != null && now - was < PRESS_COOLDOWN_MS) return;

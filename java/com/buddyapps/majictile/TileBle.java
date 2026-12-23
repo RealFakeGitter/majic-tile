@@ -98,6 +98,16 @@ final class TileBle {
     private static final int SONG_STOP = 3;
     private static final int SONG_ERROR = 32;
 
+    // A connected Tile reports its button on the broadcast channel (CID 1, TOA_BROADCAST_CID in
+    // Nordic's toa.h): 01 | 06 (TDT) | 02 (notify) | 00 single / 02 double | MIC[4]. Boop's tests
+    // hold packets captured from a real Tile, node-tile reads the same codes. The MIC is not
+    // checked: the worst a forged packet can do is stop a ring.
+    private static final int BROADCAST_CID = 1;
+    private static final int TOA_RSP_TDT = 6;
+    private static final int TDT_NOTIFY = 2;
+    private static final int PRESS_SINGLE = 0;
+    private static final int PRESS_DOUBLE = 2;
+
     /**
      * While this app is ringing a tracker itself, the tracker also marks its advertisement, so the
      * button watch must not take that for a button press and ring the phone.
@@ -937,28 +947,35 @@ final class TileBle {
     }
 
     /**
-     * Ring again and again until [stop] says the tracker was found, then tell the tracker to be
-     * quiet. Stays connected, so each new ring starts at once and nothing is lost between repeats.
+     * Ring again and again until [stop] says the tracker was found or its own button is pressed,
+     * then tell the tracker to be quiet. Stays connected, so each new ring starts at once and
+     * nothing is lost between repeats. True when the button ended it.
      */
-    static void ringLoop(Context ctx, Tiles.Tile tile, int seconds, Progress p, Stop stop) throws Exception {
+    static boolean ringLoop(Context ctx, Tiles.Tile tile, int seconds, Progress p, Stop stop) throws Exception {
         Ringer r = acquire(ctx, tile, p);
         boolean announced = false;
+        r.pressed = false;
         try {
-            while (!stop.stopped()) {
+            while (!stop.stopped() && !r.pressed) {
                 suppressUntil = System.currentTimeMillis() + 60_000L;
                 suppressName = tile.name;
                 r.ring(VOLUME_HIGH, seconds, false);
                 markUsed(tile.uuid);
                 if (!announced) {
                     announced = true;
-                    p.step("Ringing " + tile.name + "\u2026 tap \"Found it\" when you have it.");
+                    p.step("Ringing " + tile.name + "\u2026 tap \"Found it\" or press its "
+                            + "button when you have it.");
                 }
                 long until = System.currentTimeMillis() + seconds * 1000L - 250L;
-                while (System.currentTimeMillis() < until && !stop.stopped()) {
+                while (System.currentTimeMillis() < until && !stop.stopped() && !r.pressed) {
                     r.pump(100);
                 }
             }
-            Log.i(TAG, "stop: asked to stop ringing " + tile.name);
+            boolean byButton = r.pressed;
+            Log.i(TAG, "stop: asked to stop ringing " + tile.name
+                    + (byButton ? " by its button" : " by Found it"));
+            if (byButton) p.step("Button pressed on " + tile.name + ", stopping the ring\u2026");
+            return byButton;
         } catch (BleError e) {
             dropLink(tile.uuid, r); // the link is broken: nothing left to send a stop over
             throw e;
@@ -1005,6 +1022,8 @@ final class TileBle {
         private volatile boolean beatRunning;
         /** When the last play command went out, to tell in the log how long a melody lasts. */
         private volatile long playedAt;
+        /** The tracker's button was pressed on this link; ringLoop clears it before it starts. */
+        volatile boolean pressed;
 
         Ringer(Context ctx, String address, String authKeyB64, String tdtB64, Progress p) {
             this.ctx = ctx;
@@ -1085,6 +1104,14 @@ final class TileBle {
                 f[0] = raw[5] & 0xff;
                 for (int i = 6; i < raw.length; i++) f[i - 4] = raw[i] & 0xff;
                 frames.offer(f);
+            } else if (prefix == BROADCAST_CID) {
+                if (raw.length >= 4 && isPress(raw[1], raw[2], raw[3])) {
+                    notePress(raw[3], "broadcast");
+                } else {
+                    // without the last four bytes, the MIC
+                    Log.i(TAG, "link: other broadcast message "
+                            + hexOut(Arrays.copyOf(raw, Math.max(1, raw.length - 4))));
+                }
             } else if (channelPrefix != null && prefix == channelPrefix && raw.length >= 2) {
                 int len = raw.length - 2;
                 int dataLen = len >= 4 ? len - 4 : len; // strip the 4 byte MIC
@@ -1093,8 +1120,25 @@ final class TileBle {
                 for (int i = 0; i < dataLen; i++) f[2 + i] = raw[2 + i] & 0xff;
                 // a heartbeat must be answered even while nobody is ringing or finding
                 if (f[0] == 10 && dataLen >= 1 && f[2] == 3) heartbeatDue.set(true);
+                if (dataLen >= 2 && isPress(f[0], f[2], f[3])) notePress(f[3], "own channel");
                 frames.offer(f);
             }
+        }
+
+        private String sincePlay() {
+            return playedAt == 0 ? "" : ", " + (System.currentTimeMillis() - playedAt)
+                    + " ms after the last play";
+        }
+
+        private boolean isPress(int response, int type, int kind) {
+            return response == TOA_RSP_TDT && type == TDT_NOTIFY
+                    && (kind == PRESS_SINGLE || kind == PRESS_DOUBLE);
+        }
+
+        private void notePress(int kind, String where) {
+            Log.i(TAG, "button: " + shortAddress(address) + " pressed while connected ("
+                    + (kind == PRESS_DOUBLE ? "double" : "single") + ", " + where + ")" + sincePlay());
+            pressed = true;
         }
 
         @SuppressLint("MissingPermission")
@@ -1286,8 +1330,7 @@ final class TileBle {
             if (f[0] == TOA_RSP_SONG && f.length > 2) {
                 String what = f[2] == SONG_PLAY ? "playing" : f[2] == SONG_STOP ? "stopped"
                         : f[2] == SONG_ERROR ? "refused" : "code " + f[2];
-                Log.i(TAG, "song: the Tile says " + what + ", "
-                        + (System.currentTimeMillis() - playedAt) + " ms after the last play");
+                Log.i(TAG, "song: the Tile says " + what + sincePlay());
             }
             if (f[0] == TOA_RSP_ERROR) {
                 Log.w(TAG, "link: the Tile reports an error, code " + (f.length > 2 ? f[2] : -1));
