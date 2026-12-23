@@ -9,7 +9,8 @@ own button rings your phone — loudly, even on silent — with the Tile app arc
 
 ## What it does
 
-- **Ring a tracker** from your phone, or keep it ringing until you tap "Found it".
+- **Ring a tracker** from your phone, or keep it ringing until you tap "Found it", which also
+  silences the tracker at once.
 - **Find** shows the live signal strength while you walk around.
 - **Ring the phone** from any Tile's button press (detected from its Bluetooth advertisement).
 - **Left-behind alert** for the trackers you choose, five minutes after one goes out of range.

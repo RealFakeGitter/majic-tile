@@ -87,6 +87,17 @@ final class TileBle {
     private static final int COUNTER_MAX = 8641;
     private static final byte VOLUME_HIGH = 3;
 
+    // The SONG command (TOA command 5) and its answer (TOA response 7) share these first bytes.
+    // Play = 2 and stop = 3, answered with the same number; 32 is a refusal. Sources: node-tile
+    // (SongTransaction: 3 = TOA_SONG_RSP_STOP_OK), tile-wear / Boop (stop = {3}) and ha-tile
+    // (SONG_TYPE_STOP = 3); Nordic's tile_song_module.h has the matching play() and stop().
+    private static final int TOA_CMD_SONG = 5;
+    private static final int TOA_RSP_ERROR = 5;
+    private static final int TOA_RSP_SONG = 7;
+    private static final int SONG_PLAY = 2;
+    private static final int SONG_STOP = 3;
+    private static final int SONG_ERROR = 32;
+
     /**
      * While this app is ringing a tracker itself, the tracker also marks its advertisement, so the
      * button watch must not take that for a button press and ring the phone.
@@ -926,8 +937,8 @@ final class TileBle {
     }
 
     /**
-     * Ring again and again until [stop] says the tracker was found. Stays connected, so each new
-     * ring starts at once and nothing is lost between repeats.
+     * Ring again and again until [stop] says the tracker was found, then tell the tracker to be
+     * quiet. Stays connected, so each new ring starts at once and nothing is lost between repeats.
      */
     static void ringLoop(Context ctx, Tiles.Tile tile, int seconds, Progress p, Stop stop) throws Exception {
         Ringer r = acquire(ctx, tile, p);
@@ -936,12 +947,7 @@ final class TileBle {
             while (!stop.stopped()) {
                 suppressUntil = System.currentTimeMillis() + 60_000L;
                 suppressName = tile.name;
-                try {
-                    r.ring(VOLUME_HIGH, seconds, false);
-                } catch (Exception e) {
-                    dropLink(tile.uuid, r);
-                    throw e;
-                }
+                r.ring(VOLUME_HIGH, seconds, false);
                 markUsed(tile.uuid);
                 if (!announced) {
                     announced = true;
@@ -949,10 +955,16 @@ final class TileBle {
                 }
                 long until = System.currentTimeMillis() + seconds * 1000L - 250L;
                 while (System.currentTimeMillis() < until && !stop.stopped()) {
-                    Thread.sleep(100);
+                    r.pump(100);
                 }
             }
+            Log.i(TAG, "stop: asked to stop ringing " + tile.name);
+        } catch (BleError e) {
+            dropLink(tile.uuid, r); // the link is broken: nothing left to send a stop over
+            throw e;
         } finally {
+            // the repeat loop is over, but the tracker still plays the melody it was given
+            r.stopRing();
             releaseAfterUse(ctx, tile.uuid);
         }
     }
@@ -991,6 +1003,8 @@ final class TileBle {
         private final java.util.concurrent.atomic.AtomicBoolean heartbeatDue =
                 new java.util.concurrent.atomic.AtomicBoolean();
         private volatile boolean beatRunning;
+        /** When the last play command went out, to tell in the log how long a melody lasts. */
+        private volatile long playedAt;
 
         Ringer(Context ctx, String address, String authKeyB64, String tdtB64, Progress p) {
             this.ctx = ctx;
@@ -1180,7 +1194,79 @@ final class TileBle {
             } else {
                 data = new byte[]{2, 1, (byte) volume};
             }
-            sendCid(5, data, waitAck ? 7 : -1, 10000);
+            sendCid(TOA_CMD_SONG, data, waitAck ? TOA_RSP_SONG : -1, 10000);
+            playedAt = System.currentTimeMillis();
+            Log.i(TAG, "ring: play sent to " + shortAddress(address)
+                    + (data.length > 3 ? ", " + seconds + " s" : ", whole melody (no TSD)"));
+        }
+
+        /**
+         * Silence the tracker now, whatever it is playing. True when it confirmed. Never throws:
+         * it runs while a ring is being wound up, where a failure must not hide the real result.
+         */
+        boolean stopRing() {
+            if (!isAlive()) {
+                Log.i(TAG, "stop: not sent, the link to " + shortAddress(address) + " is gone");
+                return false;
+            }
+            // closing the app interrupts this thread, and the stop has to go out all the same
+            boolean interrupted = Thread.interrupted();
+            try {
+                pump(0);
+                for (int attempt = 1; attempt <= 2; attempt++) {
+                    long sent = System.currentTimeMillis();
+                    Log.i(TAG, "stop: sending the stop command to " + shortAddress(address)
+                            + " (try " + attempt + ")");
+                    sendCid(TOA_CMD_SONG, new byte[]{SONG_STOP}, -1, 0);
+                    int answer = waitSong(SONG_STOP, 1500);
+                    if (answer == SONG_STOP) {
+                        Log.i(TAG, "stop: the Tile confirmed it after "
+                                + (System.currentTimeMillis() - sent) + " ms");
+                        return true;
+                    }
+                    if (answer == SONG_ERROR) {
+                        Log.w(TAG, "stop: the Tile refused the stop command");
+                        return false;
+                    }
+                }
+                Log.w(TAG, "stop: the Tile did not answer the stop command");
+            } catch (InterruptedException e) {
+                interrupted = true;
+                Log.w(TAG, "stop: interrupted while waiting for the Tile");
+            } catch (Exception e) {
+                Log.w(TAG, "stop: failed: " + e.getMessage());
+            } finally {
+                if (interrupted) Thread.currentThread().interrupt();
+            }
+            return false;
+        }
+
+        /** Read what the tracker sends for [ms] (0: only what is already here) and react to it. */
+        void pump(long ms) throws Exception {
+            long end = System.currentTimeMillis() + ms;
+            while (true) {
+                long left = Math.max(0, end - System.currentTimeMillis());
+                int[] f = frames.poll(left, TimeUnit.MILLISECONDS);
+                if (f == null) return;
+                if (f[0] == -1) throw new BleError("The Tile disconnected.");
+                unsolicited(f);
+            }
+        }
+
+        /** Wait for the SONG answer [want] or a refusal; -1 when neither came in time. */
+        private int waitSong(int want, long timeoutMs) throws Exception {
+            long end = System.currentTimeMillis() + timeoutMs;
+            while (true) {
+                long left = end - System.currentTimeMillis();
+                if (left <= 0) return -1;
+                int[] f = frames.poll(left, TimeUnit.MILLISECONDS);
+                if (f == null) return -1;
+                if (f[0] == -1) throw new BleError("The Tile disconnected.");
+                unsolicited(f);
+                if (f[0] == TOA_RSP_SONG && f.length > 2 && (f[2] == want || f[2] == SONG_ERROR)) {
+                    return f[2];
+                }
+            }
         }
 
         private int[] waitFor(int prefix, long timeoutMs) throws Exception {
@@ -1197,6 +1283,15 @@ final class TileBle {
         }
 
         private void unsolicited(int[] f) throws Exception {
+            if (f[0] == TOA_RSP_SONG && f.length > 2) {
+                String what = f[2] == SONG_PLAY ? "playing" : f[2] == SONG_STOP ? "stopped"
+                        : f[2] == SONG_ERROR ? "refused" : "code " + f[2];
+                Log.i(TAG, "song: the Tile says " + what + ", "
+                        + (System.currentTimeMillis() - playedAt) + " ms after the last play");
+            }
+            if (f[0] == TOA_RSP_ERROR) {
+                Log.w(TAG, "link: the Tile reports an error, code " + (f.length > 2 ? f[2] : -1));
+            }
             if (f[0] == 12 && f.length > 2 && f[2] == 1) tdgDone = true;              // TDG, last chunk
             if (f[0] == 10 && f.length > 2 && f[2] == 3) {                            // TKA check
                 heartbeatDue.set(false);
@@ -1256,6 +1351,9 @@ final class TileBle {
 
             byte[] ready = sendCid(18, new byte[]{19}, 1, 10000);
             parseReady(ready);
+            Log.i(TAG, "link: " + shortAddress(address) + " features TSD=" + supported("TSD")
+                    + " TDT=" + supported("TDT") + " TPFS=" + supported("TPFS")
+                    + ", button settings in the key: " + (expectedTdt != null));
             if (supported("TFC")) {
                 sendCid(15, new byte[]{1}, -1, 0);
             } else if (supported("TDG")) {
