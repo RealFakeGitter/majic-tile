@@ -39,6 +39,10 @@ final class PhoneRinger {
     private MediaPlayer player;
     private Vibrator vibrator;
 
+    /** The tracker whose button started this ring, so Found it can silence it too. */
+    private volatile String ringTileUuid;
+    private volatile String ringTileName;
+
     private PhoneRinger(Context ctx) {
         this.ctx = ctx.getApplicationContext();
     }
@@ -54,6 +58,14 @@ final class PhoneRinger {
 
     void start() {
         start(0);
+    }
+
+    /** Start the ring from a Tile's button press: Found it also stops the Tile's own beep. */
+    void startFromTile(String uuid, String name, long maxMs) {
+        if (player != null) return;
+        ringTileUuid = uuid;
+        ringTileName = name;
+        start(maxMs);
     }
 
     /** Start the ring; with [maxMs] > 0 it stops by itself after that time. */
@@ -107,6 +119,14 @@ final class PhoneRinger {
         ringing = false;
         stopVibration();
         cancelNotification();
+        String uuid = ringTileUuid;
+        String name = ringTileName;
+        ringTileUuid = null;
+        ringTileName = null;
+        if (uuid != null && !uuid.isEmpty()) {
+            // the button that rang the phone also made the Tile itself beep: quiet it now
+            new Thread(() -> TileBle.stopButtonBeep(ctx, uuid, name), "tile-quiet").start();
+        }
     }
 
     /** A heads-up "Found it" card, so the ring can be stopped without opening the app. */
