@@ -982,6 +982,10 @@ final class TileBle {
         } finally {
             // the repeat loop is over, but the tracker still plays the melody it was given
             r.stopRing();
+            // Found it: let the stopped tracker's advert flag settle briefly, then honour its
+            // button again. If its own button stopped the ring, keep ignoring it (the user is
+            // right at the tracker and does not want the phone to ring).
+            if (!r.pressed) suppressUntil = System.currentTimeMillis() + 2000L;
             releaseAfterUse(ctx, tile.uuid);
         }
     }
