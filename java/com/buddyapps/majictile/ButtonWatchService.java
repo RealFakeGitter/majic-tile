@@ -41,7 +41,7 @@ import javax.crypto.spec.SecretKeySpec;
  *
  * It never talks to the cloud and does not need the Tile app: a tracker marks its advertisement
  * while its button is pressed (the flags byte of the 0xFEED service data goes from 0x00 to 0x01),
- * and this service watches for that.
+ * and this service watches for that. Once the phone rings, the tracker sounds briefly to confirm.
  */
 public class ButtonWatchService extends Service {
 
@@ -85,6 +85,7 @@ public class ButtonWatchService extends Service {
     private List<Track> tracks = new ArrayList<>();
     /** Shared by this service and the left-behind watch's scans, which run in the same process. */
     private static final Map<String, Long> lastPress = new HashMap<>();
+    private static volatile long lastIgnoredLog;
 
     @Override
     public void onCreate() {
@@ -276,14 +277,28 @@ public class ButtonWatchService extends Service {
         try {
             long now = System.currentTimeMillis();
             // while this app rings that tracker itself, its advert looks the same: ignore it
-            if (name.equals(TileBle.suppressName) && now < TileBle.suppressUntil) return;
+            if (name.equals(TileBle.suppressName) && now < TileBle.suppressUntil) {
+                if (now - lastIgnoredLog > 5000) {
+                    lastIgnoredLog = now;
+                    Log.i(TAG, "button: flag from " + name + " ignored, this app rang it itself (for "
+                            + (TileBle.suppressUntil - now) / 1000 + " s more)");
+                }
+                return;
+            }
             synchronized (lastPress) {
                 Long was = lastPress.get(name);
                 if (was != null && now - was < PRESS_COOLDOWN_MS) return;
                 lastPress.put(name, now);
             }
             Log.i(TAG, "Tile button over Bluetooth: " + name + " rssi=" + rssi);
+            boolean already = PhoneRinger.ringing;
             PhoneRinger.get(ctx).start(5 * 60_000L);
+            if (already || !PhoneRinger.ringing) {
+                Log.i(TAG, "confirm: no sound on " + name + ", the phone "
+                        + (already ? "was already ringing" : "did not ring"));
+            } else {
+                TileBle.confirmButton(ctx, uuid, name);
+            }
         } catch (Throwable e) {
             Log.w(TAG, "button ring failed: " + e);
         }

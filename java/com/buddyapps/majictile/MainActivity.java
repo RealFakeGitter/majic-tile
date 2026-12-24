@@ -628,8 +628,8 @@ public class MainActivity extends Activity {
         }
 
         TextView hint = new TextView(this);
-        hint.setText("Ring keeps the tracker ringing until you tap Found it. Find shows the signal "
-                + "strength as you walk around.");
+        hint.setText("Ring keeps the tracker ringing until you tap Found it or press its button. "
+                + "Find shows the signal strength as you walk around.");
         hint.setTextColor(0xFF5D6B7D);
         hint.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
         root.addView(hint, marginTop(22));
@@ -705,10 +705,10 @@ public class MainActivity extends Activity {
         render();
         io.execute(() -> {
             try {
-                TileBle.ringLoop(MainActivity.this, t, 2, this::step, () -> stopFlag);
+                boolean byButton = TileBle.ringLoop(MainActivity.this, t, 2, this::step, () -> stopFlag);
                 // the tracker is right here: note where "here" is now, not where the cloud last saw it
                 Places.logSighting(MainActivity.this, t, false);
-                message = stopFlag ? "Stopped." : "Tracker is ringing.";
+                message = byButton ? "Stopped: you pressed the button on " + t.name + "." : "Stopped.";
             } catch (Throwable e) {
                 message = describe(e);
             } finally {

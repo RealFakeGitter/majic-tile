@@ -23,6 +23,9 @@ final class Tiles {
     private static final String PREFS = "magictile";
     private static final String KEY_ADDED = "added_tiles";
 
+    // Android's JSONException quotes the whole text it could not read, so the catch blocks below log
+    // only its type: the text holds the trackers' secret keys.
+
     static final class Tile {
         String uuid = "";
         String name = "";
@@ -124,7 +127,7 @@ final class Tiles {
                 if (t != null) out.add(t);
             }
         } catch (Exception e) {
-            Log.e("MajicTile", "Could not read tiles.json: " + e);
+            Log.e("MajicTile", "Could not read tiles.json: " + e.getClass().getSimpleName());
         }
     }
 
@@ -142,7 +145,7 @@ final class Tiles {
                 if (t != null) out.add(t);
             }
         } catch (Exception e) {
-            Log.e("MajicTile", "Could not read added tiles: " + e);
+            Log.e("MajicTile", "Could not read added tiles: " + e.getClass().getSimpleName());
         }
         return out;
     }
@@ -210,7 +213,7 @@ final class Tiles {
             for (Tile t : found) add(ctx, t);
             return found.size();
         } catch (Exception e) {
-            Log.w("MajicTile", "import failed: " + e);
+            Log.w("MajicTile", "import failed: " + e.getClass().getSimpleName());
             return -1;
         }
     }
@@ -240,7 +243,7 @@ final class Tiles {
                 }
             }
         } catch (Exception e) {
-            Log.w("MajicTile", "parse failed: " + e);
+            Log.w("MajicTile", "parse failed: " + e.getClass().getSimpleName());
         }
         return found;
     }
